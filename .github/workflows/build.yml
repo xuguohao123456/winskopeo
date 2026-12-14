@@ -2,8 +2,14 @@ name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（例如 1.25.2，留空则自动获取官方最新版并编译）'
+        required: false
+        default: ''
+        type: string
   schedule:
-    - cron: '0 0 * * 0' # once a week
+    - cron: '0 0 * * 0' # 每周日自动检查一次
 
 permissions:
   contents: write
@@ -15,12 +21,23 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.result }}
     steps:
-      - name: Find latest version
+      - name: Find target version
         uses: actions/github-script@v7
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         with:
           result-encoding: string
           script: |
+            // 1. 如果手动触发时填写了具体版本号，直接去除可能自带的 'v' 前缀并返回
+            const manual = (process.env.INPUT_VERSION || '').trim().replace(/^v/, '');
+            if (manual) {
+              console.log(`Using manual input version: ${manual}`);
+              return manual;
+            }
+
+            // 2. 查询官方最新 Release 与当前仓库最新 Release
             const result = await github.graphql(`query($owner: String!, $repo: String!) {
               remote: repository(owner:"podman-container-tools", name:"skopeo") {
                 latestRelease {
@@ -40,7 +57,13 @@ jobs:
 
             const remote = result?.remote?.latestRelease?.tagName;
             const local = result?.local?.latestRelease?.tagName;
-            if (remote && remote !== local) {
+
+            if (!remote) {
+              return 'nope';
+            }
+
+            // 3. 如果是手动触发(workflow_dispatch)，即使版本相同也强制编译；如果是定时任务，仅在有新版本时编译
+            if (process.env.EVENT_NAME === 'workflow_dispatch' || remote !== local) {
               return remote.replace(/^v/, '');
             } else {
               return 'nope';
@@ -67,7 +90,7 @@ jobs:
           sudo apt-get install -y mingw-w64 curl make
 
       - name: Fetch source
-        run: curl -L https://github.com/podman-container-tools/skopeo/archive/refs/tags/v${{ env.VERSION }}.tar.gz -o - | tar xzv
+        run: curl -L https://github.com{{ env.VERSION }}.tar.gz -o - | tar xzv
 
       - name: Build skopeo
         working-directory: skopeo-${{ env.VERSION }}
@@ -77,20 +100,44 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: `v${process.env.VERSION}`,
-              name: `v${process.env.VERSION}`,
-              draft: false,
-              prerelease: false,
-              body: `Skopeo v${process.env.VERSION} for Windows (no signing/gpg support)`,
-            });
+            const tagName = `v${process.env.VERSION}`;
+            let releaseId;
+
+            // 检查是否已存在同名 Release，存在则复用（方便重新编译覆盖），不存在则新建
+            try {
+              const existing = await github.rest.repos.getReleaseByTag({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                tag: tagName,
+              });
+              releaseId = existing.data.id;
+              // 删除旧的同名 skopeo.exe 附件以便重新上传
+              for (const asset of existing.data.assets) {
+                if (asset.name === 'skopeo.exe') {
+                  await github.rest.repos.deleteReleaseAsset({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    asset_id: asset.id,
+                  });
+                }
+              }
+            } catch (e) {
+              const release = await github.rest.repos.createRelease({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                tag_name: tagName,
+                name: tagName,
+                draft: false,
+                prerelease: false,
+                body: `Skopeo ${tagName} for Windows (no signing/gpg support)`,
+              });
+              releaseId = release.data.id;
+            }
 
             await github.rest.repos.uploadReleaseAsset({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: release.data.id,
+              release_id: releaseId,
               name: 'skopeo.exe',
               data: require('fs').readFileSync(`skopeo-${process.env.VERSION}/bin/skopeo.windows.amd64.exe`),
             });
