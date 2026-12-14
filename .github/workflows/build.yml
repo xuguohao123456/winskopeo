@@ -16,32 +16,36 @@ jobs:
       version: ${{ steps.version.outputs.result }}
     steps:
       - name: Find latest version
-        uses: actions/github-script@v6
+        uses: actions/github-script@v7
         id: version
         with:
           result-encoding: string
           script: |
-            const result = await github.graphql(`query {
-              remote: repository(owner:"containers", name:"skopeo") {
+            const result = await github.graphql(`query($owner: String!, $repo: String!) {
+              remote: repository(owner:"podman-container-tools", name:"skopeo") {
                 latestRelease {
                   tagName
                 }
               }
-              local: repository(owner:"passcod", name:"winskopeo") {
+              local: repository(owner:$owner, name:$repo) {
                 latestRelease {
                   tagName
                 }
               }
-            }`);
+            }`, {
+              owner: context.repo.owner,
+              repo: context.repo.repo
+            });
             console.log(result);
 
             const remote = result?.remote?.latestRelease?.tagName;
             const local = result?.local?.latestRelease?.tagName;
-            if (remote !== local && remote !== null) {
+            if (remote && remote !== local) {
               return remote.replace(/^v/, '');
             } else {
               return 'nope';
             }
+
   build:
     needs: version
     if: needs.version.outputs.version != 'nope'
@@ -52,10 +56,15 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
 
     steps:
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y mingw-w64 curl golang-1.26 make
+          sudo apt-get install -y mingw-w64 curl make
 
       - name: Fetch source
         run: curl -L https://github.com/podman-container-tools/skopeo/archive/refs/tags/v${{ env.VERSION }}.tar.gz -o - | tar xzv
@@ -65,7 +74,7 @@ jobs:
         run: make bin/skopeo.windows.amd64.exe
 
       - name: Create release
-        uses: actions/github-script@v6
+        uses: actions/github-script@v7
         with:
           script: |
             const release = await github.rest.repos.createRelease({
